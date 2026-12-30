@@ -79,6 +79,21 @@ def as_text(messages):
     return "\n\n".join(("ME" if m["role"] == "user" else "COACH") + ": " + m["content"] for m in messages)
 
 
+def save_history(messages, now):
+    """Write the chat to a new file. Never overwrites one saved in the same minute."""
+    HISTORY.mkdir(exist_ok=True)
+    text = f"# Chat — {now:%B %d, %Y %I:%M %p}\n\n{as_text(messages)}\n"
+    stem, n = f"{now:%Y-%m-%d_%H-%M}", 1
+    while True:
+        name = f"{stem}.md" if n == 1 else f"{stem}_{n:02d}.md"  # "_02" sorts after ".md", so newest stays last
+        try:
+            with open(HISTORY / name, "x") as f:
+                f.write(text)
+            return
+        except FileExistsError:
+            n += 1
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -149,9 +164,7 @@ class Handler(BaseHTTPRequestHandler):
         status = "ok"
         if any(m["role"] == "user" for m in messages):
             now = datetime.now()
-            HISTORY.mkdir(exist_ok=True)
-            (HISTORY / f"{now:%Y-%m-%d_%H-%M}.md").write_text(
-                f"# Chat — {now:%B %d, %Y %I:%M %p}\n\n{as_text(messages)}\n")
+            save_history(messages, now)
             prompt = SUMMARIZE.format(date=now.strftime("%B %d, %Y"), memory=read_memory(), chat=as_text(messages))
             try:
                 with ollama([{"role": "user", "content": prompt}], False, 0.2) as resp:
