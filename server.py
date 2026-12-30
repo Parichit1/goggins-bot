@@ -83,6 +83,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def send_json(self, code, data):
+        body = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def from_this_page(self):
+        """True only for requests made by the bot's own page, so other websites can't reach your memory."""
+        hosts = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}
+        origin = self.headers.get("Origin")
+        return (self.headers.get("Host") in hosts
+                and (origin is None or origin in {f"http://{h}" for h in hosts})
+                and self.headers.get_content_type() == "application/json")
+
     def do_GET(self):
         if self.path not in ("/", "/index.html"):
             self.send_error(404)
@@ -95,7 +111,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+        if not self.from_this_page():
+            self.send_json(403, {"error": "Request blocked: it didn't come from the bot's own page."})
+            return
+        try:
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            messages = [{"role": m["role"], "content": m["content"]} for m in data["messages"]
+                        if m["role"] in ("user", "assistant") and isinstance(m["content"], str)]
+        except (KeyError, TypeError, ValueError):
+            self.send_json(400, {"error": "Bad request."})
+            return
         if self.path == "/chat":
             self.chat(messages)
         elif self.path == "/end":
@@ -139,11 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                     status = "memory not updated (summary came back in the wrong format); chat saved to history"
             except Exception as e:
                 status = f"memory not updated ({e}); chat saved to history"
-        body = json.dumps({"status": status}).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(body)
+        self.send_json(200, {"status": status})
 
 
 if __name__ == "__main__":
