@@ -1,0 +1,10 @@
+# Personal data: never upload
+memory.md
+memory-previous.md
+history/
+
+# System files
+.DS_Store
+__pycache__/
+*.pyc
+.env

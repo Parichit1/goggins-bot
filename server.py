@@ -1,0 +1,153 @@
+"""Goggins Bot: a tiny local web chat backed by Ollama. No extra packages needed.
+
+persona.md  -> how the coach thinks and talks (read before every reply)
+memory.md   -> short running summary of you (read before every reply, updated on "New chat")
+history/    -> full copy of every finished chat (for you; the bot doesn't read these)
+"""
+import json
+import urllib.request
+import webbrowser
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+MODEL = "qwen3:8b"          # change to any model you've pulled with `ollama pull`
+PORT = 8787
+OLLAMA = "http://127.0.0.1:11434/api/chat"
+LAST_CHAT_CHARS = 6000      # how much of the previous chat to re-read
+CONTEXT = 12288             # how much text the model can see at once (persona + memory + chat)
+HERE = Path(__file__).parent
+MEMORY = HERE / "memory.md"
+HISTORY = HERE / "history"
+
+SUMMARIZE = """You maintain a memory file for an accountability coach about the person it coaches.
+Below is the CURRENT MEMORY and a NEW CONVERSATION from {date}.
+Rewrite the memory so it includes anything important from the new conversation.
+
+Rules:
+- Only record facts the person actually said. Never invent or assume.
+- Keep these sections exactly: ## About me, ## Goals, ## Struggles and patterns, ## Commitments, ## Wins
+- Under Commitments, write each promise with the date it was made, its deadline if given, and a status, in this format: "- (date) [OPEN] what they promised (deadline)".
+  A new promise is always [OPEN]. Change it to [DONE] only if the person clearly says they did it, or [BROKEN] only if they clearly say they didn't. Never assume. Keep old commitments instead of deleting them.
+- Put each fact in the right section and keep the person's own numbers and timeframes exactly (don't move a detail from one habit to another).
+- Short bullet points. Merge duplicates. Drop trivial details. Stay under 350 words total.
+- Output ONLY the updated memory, starting with "# What I know about you". No other text.
+
+CURRENT MEMORY:
+{memory}
+
+NEW CONVERSATION:
+{chat}"""
+
+
+def ollama(messages, stream, temperature):
+    payload = {"model": MODEL, "messages": messages, "stream": stream, "think": False,
+               "options": {"temperature": temperature, "num_ctx": CONTEXT}}
+    req = urllib.request.Request(OLLAMA, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return urllib.request.urlopen(req)
+
+
+def read_memory():
+    return MEMORY.read_text().strip() if MEMORY.exists() else "(nothing yet: this is your first conversation)"
+
+
+def last_chat():
+    """The most recent saved chat, trimmed to its last part so it fits the model."""
+    files = sorted(HISTORY.glob("*.md")) if HISTORY.exists() else []
+    if not files:
+        return "(none yet)"
+    text = files[-1].read_text()
+    return text if len(text) <= LAST_CHAT_CHARS else "...(earlier part cut)...\n" + text[-LAST_CHAT_CHARS:]
+
+
+def system_prompt():
+    persona = (HERE / "persona.md").read_text()  # re-read so edits apply instantly
+    today = datetime.now().strftime("%A, %B %d, %Y")
+    return (f"{persona}\n\nTODAY IS {today}.\n\n"
+            "WHAT YOU REMEMBER ABOUT THIS PERSON (summary of all past conversations):\n"
+            f"{read_memory()}\n\n"
+            "YOUR LAST CONVERSATION WITH THIS PERSON (word for word):\n"
+            f"{last_chat()}\n\n"
+            "Use this memory naturally. For [OPEN] commitments whose deadline has passed, ASK whether they did it "
+            "and demand a straight answer; never assume they failed or succeeded. Call out repeated patterns, "
+            "remind them of wins when they doubt themselves. Only mention what is written above; "
+            "never invent past conversations or promises.")
+
+
+def as_text(messages):
+    return "\n\n".join(("ME" if m["role"] == "user" else "COACH") + ": " + m["content"] for m in messages)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path not in ("/", "/index.html"):
+            self.send_error(404)
+            return
+        body = (HERE / "index.html").read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+        if self.path == "/chat":
+            self.chat(messages)
+        elif self.path == "/end":
+            self.end_chat(messages)
+        else:
+            self.send_error(404)
+
+    def chat(self, messages):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        try:
+            with ollama([{"role": "system", "content": system_prompt()}] + messages, True, 0.8) as resp:
+                for line in resp:
+                    if not line.strip():
+                        continue
+                    chunk = json.loads(line).get("message", {}).get("content", "")
+                    if chunk:
+                        self.wfile.write(chunk.encode())
+                        self.wfile.flush()
+        except Exception as e:
+            self.wfile.write(f"\n[Error talking to Ollama: {e}. Is the Ollama app running?]".encode())
+
+    def end_chat(self, messages):
+        """Save the full chat to history/ and fold it into memory.md."""
+        status = "ok"
+        if any(m["role"] == "user" for m in messages):
+            now = datetime.now()
+            HISTORY.mkdir(exist_ok=True)
+            (HISTORY / f"{now:%Y-%m-%d_%H-%M}.md").write_text(
+                f"# Chat — {now:%B %d, %Y %I:%M %p}\n\n{as_text(messages)}\n")
+            prompt = SUMMARIZE.format(date=now.strftime("%B %d, %Y"), memory=read_memory(), chat=as_text(messages))
+            try:
+                with ollama([{"role": "user", "content": prompt}], False, 0.2) as resp:
+                    new = json.loads(resp.read())["message"]["content"].strip()
+                if new.startswith("# What I know about you"):
+                    if MEMORY.exists():  # keep one previous version in case a summary goes wrong
+                        (HERE / "memory-previous.md").write_text(MEMORY.read_text())
+                    MEMORY.write_text(new + "\n")
+                else:
+                    status = "memory not updated (summary came back in the wrong format); chat saved to history"
+            except Exception as e:
+                status = f"memory not updated ({e}); chat saved to history"
+        body = json.dumps({"status": status}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    url = f"http://localhost:{PORT}"
+    print(f"Goggins Bot running at {url}  (model: {MODEL})  — Ctrl+C to stop")
+    webbrowser.open(url)
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
