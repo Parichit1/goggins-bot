@@ -5,6 +5,7 @@ memory.md   -> short running summary of you (read before every reply, updated on
 history/    -> full copy of every finished chat (for you; the bot doesn't read these)
 """
 import json
+import urllib.error
 import urllib.request
 import webbrowser
 from datetime import datetime
@@ -47,6 +48,40 @@ def ollama(messages, stream, temperature):
     req = urllib.request.Request(OLLAMA, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
     return urllib.request.urlopen(req)
+
+
+def explain(e):
+    """Turn an Ollama failure into something a person can act on."""
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code == 404:
+            return f'The model "{MODEL}" isn\'t downloaded. In Terminal, run: ollama pull {MODEL}'
+        return f"Ollama had a problem (error {e.code}). Try again, or restart the Ollama app."
+    if isinstance(e, urllib.error.URLError):
+        return "Ollama isn't running. Open the Ollama app, then retry."
+    return f"Something went wrong: {e}"
+
+
+def reply_events(messages):
+    """Yield the reply as {"text"} events, then one {"done"} or {"error"} so the page can tell them apart."""
+    try:
+        system = system_prompt()
+        chat = fit_chat(messages, max(CONTEXT - REPLY_ROOM - tokens(system), 1000))
+        with ollama([{"role": "system", "content": system}] + chat, True, 0.8) as resp:
+            for line in resp:
+                if not line.strip():
+                    continue
+                event = json.loads(line)
+                if event.get("error"):
+                    raise RuntimeError(event["error"])
+                text = event.get("message", {}).get("content", "")
+                if text:
+                    yield {"text": text}
+                if event.get("done"):
+                    yield {"done": True}
+                    return
+        yield {"error": "The reply was cut off."}
+    except Exception as e:
+        yield {"error": explain(e)}
 
 
 def read_memory():
@@ -200,21 +235,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def chat(self, messages):
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
         self.end_headers()
         try:
-            system = system_prompt()
-            chat = fit_chat(messages, max(CONTEXT - REPLY_ROOM - tokens(system), 1000))
-            with ollama([{"role": "system", "content": system}] + chat, True, 0.8) as resp:
-                for line in resp:
-                    if not line.strip():
-                        continue
-                    chunk = json.loads(line).get("message", {}).get("content", "")
-                    if chunk:
-                        self.wfile.write(chunk.encode())
-                        self.wfile.flush()
-        except Exception as e:
-            self.wfile.write(f"\n[Error talking to Ollama: {e}. Is the Ollama app running?]".encode())
+            for event in reply_events(messages):
+                self.wfile.write(json.dumps(event).encode() + b"\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the page was closed or refreshed
 
     def end_chat(self, messages):
         """Save the full chat to history/ and fold it into memory.md."""

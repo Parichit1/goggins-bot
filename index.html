@@ -15,6 +15,9 @@
   .user { background: #1c1c1c; padding: 10px 14px; border-radius: 10px; margin-left: 15%; }
   .bot { border-left: 3px solid #c8102e; padding-left: 14px; }
   .empty { color: #8f8f8f; text-align: center; margin-top: 25vh; }
+  .notice { border: 1px solid #5a1a24; border-radius: 10px; padding: 12px 14px; margin: 0 0 18px; color: #ddd; }
+  .notice div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .notice button { background: none; border: 1px solid #555; color: #eee; padding: 6px 12px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 14px; }
   form { display: flex; gap: 10px; padding: 14px 20px 20px; max-width: 760px; width: 100%; margin: 0 auto; }
   textarea { flex: 1; resize: none; background: #161616; color: #eee; border: 1px solid #2c2c2c; border-radius: 10px; padding: 12px; font: inherit; height: 56px; }
   textarea:focus { outline: none; border-color: #c8102e; }
@@ -42,9 +45,26 @@ function add(role, text) {
   log.appendChild(d); log.scrollTop = log.scrollHeight;
   return d;
 }
-messages.forEach(m => add(m.role, m.content));
-
 const clearBtn = document.getElementById('clear');
+let busy = false;
+function setBusy(on) { busy = on; send.disabled = on; clearBtn.disabled = on; }
+function clearNotice() { log.querySelector('.notice')?.remove(); }
+function notice(text, buttons) {
+  clearNotice();
+  const box = document.createElement('div'), row = document.createElement('div');
+  box.className = 'notice'; box.setAttribute('role', 'alert'); box.textContent = text;
+  for (const [label, action] of buttons) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = label; b.onclick = action; row.appendChild(b);
+  }
+  box.appendChild(row); log.appendChild(box); log.scrollTop = log.scrollHeight;
+}
+
+// Older versions saved error messages as coach replies. Drop any that are still stored.
+messages = messages.filter(m => m.role === 'user' || !/^\[Could not reach the bot|\[Error talking to Ollama:/.test(m.content));
+messages.forEach(m => add(m.role, m.content));
+if (messages.at(-1)?.role === 'user') notice('Your last message didn\'t get a reply.', [['Retry', getReply]]);
+
 clearBtn.onclick = async () => {
   let note = '';
   if (messages.length) {
@@ -66,21 +86,44 @@ clearBtn.onclick = async () => {
 function alertLine(text) { const p = document.createElement('p'); p.className = 'empty'; p.style.marginTop = '8px'; p.textContent = text; log.appendChild(p); }
 t.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); document.getElementById('f').requestSubmit(); } });
 
-document.getElementById('f').onsubmit = async e => {
+document.getElementById('f').onsubmit = e => {
   e.preventDefault();
-  const text = t.value.trim(); if (!text) return;
-  t.value = ''; send.disabled = true;
+  const text = t.value.trim(); if (!text || busy) return;
+  t.value = ''; clearNotice();
   messages.push({ role: 'user', content: text }); save(); add('user', text);
-  const box = add('assistant', '…'); let reply = '';
+  getReply();
+};
+
+async function getReply() {
+  if (busy) return;
+  setBusy(true); clearNotice();
+  const box = add('assistant', '…'); let reply = '', error = '', done = false;
+  const handle = line => {
+    if (!line.trim()) return;
+    const ev = JSON.parse(line);
+    if (ev.error) error = ev.error;
+    if (ev.done) done = true;
+    if (ev.text) { reply += ev.text; box.textContent = reply; log.scrollTop = log.scrollHeight; }
+  };
   try {
     const res = await fetch('/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages }) });
-    const reader = res.body.getReader(), dec = new TextDecoder();
-    for (;;) { const { done, value } = await reader.read(); if (done) break; reply += dec.decode(value, { stream: true }); box.textContent = reply; log.scrollTop = log.scrollHeight; }
-  } catch (err) { reply = '[Could not reach the bot. Is server.py running?]'; box.textContent = reply; }
-  messages.push({ role: 'assistant', content: reply });
-  save();
-  send.disabled = false; t.focus();
-};
+    if (!res.ok) error = (await res.json()).error;
+    else {
+      const reader = res.body.getReader(), dec = new TextDecoder(); let buf = '';
+      for (;;) {
+        const { done: end, value } = await reader.read(); if (end) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n'); buf = lines.pop(); lines.forEach(handle);
+      }
+      handle(buf);
+      if (!error && !done) error = 'The reply was cut off.';
+      if (!error && !reply.trim()) error = 'The coach sent back an empty reply.';
+    }
+  } catch (err) { error = 'Can\'t reach the bot. Start it again with "Start Goggins Bot.command", then retry.'; }
+  if (error) { box.remove(); notice(error, [['Retry', getReply]]); }
+  else { messages.push({ role: 'assistant', content: reply }); save(); }
+  setBusy(false); t.focus();
+}
 </script>
 </body>
 </html>
