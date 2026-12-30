@@ -16,6 +16,7 @@ PORT = 8787
 OLLAMA = "http://127.0.0.1:11434/api/chat"
 LAST_CHAT_CHARS = 6000      # how much of the previous chat to re-read
 CONTEXT = 12288             # how much text the model can see at once (persona + memory + chat)
+REPLY_ROOM = 1500           # part of CONTEXT kept free for the model's answer
 HERE = Path(__file__).parent
 MEMORY = HERE / "memory.md"
 HISTORY = HERE / "history"
@@ -77,6 +78,60 @@ def system_prompt():
 
 def as_text(messages):
     return "\n\n".join(("ME" if m["role"] == "user" else "COACH") + ": " + m["content"] for m in messages)
+
+
+def tokens(text):
+    """Rough, deliberately high estimate of how many tokens a text uses."""
+    return len(text.encode()) // 3 + 8
+
+
+def cut(text, limit):
+    """Shorten one text to about `limit` tokens."""
+    if tokens(text) <= limit:
+        return text
+    return text.encode()[:max(limit - 20, 0) * 3].decode(errors="ignore") + " ...(cut)"
+
+
+def fit_chat(messages, room):
+    """The newest messages that fit in `room` tokens, so the persona and memory never get pushed out."""
+    kept = []
+    for m in reversed(messages):
+        if not kept:
+            m = {**m, "content": cut(m["content"], room)}
+        room -= tokens(m["content"])
+        if kept and room < 0:
+            break
+        kept.insert(0, m)
+    while len(kept) > 1 and kept[0]["role"] != "user":  # don't open on a reply to something that was dropped
+        kept.pop(0)
+    return kept
+
+
+def split_chat(messages, room):
+    """Split a chat into parts of at most `room` tokens each, so a long one is summarized in full."""
+    parts, part, used = [], [], 0
+    for m in messages:
+        m = {**m, "content": cut(m["content"], room)}
+        size = tokens(m["content"])
+        if part and used + size > room:
+            parts.append(part)
+            part, used = [], 0
+        part.append(m)
+        used += size
+    return parts + [part] if part else parts
+
+
+def summarize(messages, now):
+    """Fold a chat into the current memory and return the new memory text."""
+    memory, date = read_memory(), now.strftime("%B %d, %Y")
+    room = max(CONTEXT - REPLY_ROOM - tokens(SUMMARIZE) - 2 * tokens(memory), 2000)
+    for part in split_chat(messages, room):
+        prompt = SUMMARIZE.format(date=date, memory=memory, chat=as_text(part))
+        with ollama([{"role": "user", "content": prompt}], False, 0.2) as resp:
+            memory = json.loads(resp.read())["message"]["content"].strip()
+        if not memory.startswith("# What I know about you"):
+            raise ValueError("summary came back in the wrong format")
+    return memory
 
 
 def save_history(messages, now):
@@ -148,7 +203,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
         try:
-            with ollama([{"role": "system", "content": system_prompt()}] + messages, True, 0.8) as resp:
+            system = system_prompt()
+            chat = fit_chat(messages, max(CONTEXT - REPLY_ROOM - tokens(system), 1000))
+            with ollama([{"role": "system", "content": system}] + chat, True, 0.8) as resp:
                 for line in resp:
                     if not line.strip():
                         continue
@@ -165,16 +222,11 @@ class Handler(BaseHTTPRequestHandler):
         if any(m["role"] == "user" for m in messages):
             now = datetime.now()
             save_history(messages, now)
-            prompt = SUMMARIZE.format(date=now.strftime("%B %d, %Y"), memory=read_memory(), chat=as_text(messages))
             try:
-                with ollama([{"role": "user", "content": prompt}], False, 0.2) as resp:
-                    new = json.loads(resp.read())["message"]["content"].strip()
-                if new.startswith("# What I know about you"):
-                    if MEMORY.exists():  # keep one previous version in case a summary goes wrong
-                        (HERE / "memory-previous.md").write_text(MEMORY.read_text())
-                    MEMORY.write_text(new + "\n")
-                else:
-                    status = "memory not updated (summary came back in the wrong format); chat saved to history"
+                new = summarize(messages, now)
+                if MEMORY.exists():  # keep one previous version in case a summary goes wrong
+                    (HERE / "memory-previous.md").write_text(MEMORY.read_text())
+                MEMORY.write_text(new + "\n")
             except Exception as e:
                 status = f"memory not updated ({e}); chat saved to history"
         self.send_json(200, {"status": status})
