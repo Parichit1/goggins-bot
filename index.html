@@ -33,6 +33,7 @@
 const log = document.getElementById('log'), t = document.getElementById('t'), send = document.getElementById('send');
 let messages = JSON.parse(localStorage.getItem('goggins-chat') || '[]');
 
+function save() { localStorage.setItem('goggins-chat', JSON.stringify(messages)); }
 function add(role, text) {
   log.querySelector('.empty')?.remove();
   const d = document.createElement('div');
@@ -69,7 +70,7 @@ document.getElementById('f').onsubmit = async e => {
   e.preventDefault();
   const text = t.value.trim(); if (!text) return;
   t.value = ''; send.disabled = true;
-  messages.push({ role: 'user', content: text }); add('user', text);
+  messages.push({ role: 'user', content: text }); save(); add('user', text);
   const box = add('assistant', '…'); let reply = '';
   try {
     const res = await fetch('/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages }) });
@@ -77,7 +78,7 @@ document.getElementById('f').onsubmit = async e => {
     for (;;) { const { done, value } = await reader.read(); if (done) break; reply += dec.decode(value, { stream: true }); box.textContent = reply; log.scrollTop = log.scrollHeight; }
   } catch (err) { reply = '[Could not reach the bot. Is server.py running?]'; box.textContent = reply; }
   messages.push({ role: 'assistant', content: reply });
-  localStorage.setItem('goggins-chat', JSON.stringify(messages));
+  save();
   send.disabled = false; t.focus();
 };
 </script>
