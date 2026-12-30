@@ -229,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/chat":
             self.chat(messages)
         elif self.path == "/end":
-            self.end_chat(messages)
+            self.end_chat(messages, data.get("skip_memory") is True)
         else:
             self.send_error(404)
 
@@ -244,20 +244,24 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass  # the page was closed or refreshed
 
-    def end_chat(self, messages):
-        """Save the full chat to history/ and fold it into memory.md."""
-        status = "ok"
+    def end_chat(self, messages, skip_memory):
+        """Fold the chat into memory.md and save a full copy to history/.
+
+        If the memory update fails, nothing is saved, so the page can keep the chat open and retry.
+        """
         if any(m["role"] == "user" for m in messages):
             now = datetime.now()
-            save_history(messages, now)
             try:
-                new = summarize(messages, now)
-                if MEMORY.exists():  # keep one previous version in case a summary goes wrong
-                    (HERE / "memory-previous.md").write_text(MEMORY.read_text())
-                MEMORY.write_text(new + "\n")
+                new = None if skip_memory else summarize(messages, now)
+                save_history(messages, now)
+                if new:
+                    if MEMORY.exists():  # keep one previous version in case a summary goes wrong
+                        (HERE / "memory-previous.md").write_text(MEMORY.read_text())
+                    MEMORY.write_text(new + "\n")
             except Exception as e:
-                status = f"memory not updated ({e}); chat saved to history"
-        self.send_json(200, {"status": status})
+                self.send_json(200, {"ok": False, "error": explain(e)})
+                return
+        self.send_json(200, {"ok": True})
 
 
 if __name__ == "__main__":

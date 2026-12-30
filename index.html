@@ -65,25 +65,28 @@ messages = messages.filter(m => m.role === 'user' || !/^\[Could not reach the bo
 messages.forEach(m => add(m.role, m.content));
 if (messages.at(-1)?.role === 'user') notice('Your last message didn\'t get a reply.', [['Retry', getReply]]);
 
-clearBtn.onclick = async () => {
-  let note = '';
+clearBtn.onclick = () => endChat(false);
+
+async function endChat(skipMemory) {
+  if (busy) return;
   if (messages.length) {
-    clearBtn.disabled = true; send.disabled = true; clearBtn.textContent = 'Saving to memory…';
+    setBusy(true); clearNotice(); clearBtn.textContent = skipMemory ? 'Saving…' : 'Saving to memory…';
+    let error = '';
     try {
-      const res = await fetch('/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages }) });
-      const { status } = await res.json();
-      if (status !== 'ok') note = status;
-    } catch (err) {
-      alertLine('Could not save this chat to memory. Is the bot running? Your chat is still here.');
-      clearBtn.disabled = false; send.disabled = false; clearBtn.textContent = 'New chat'; return;
+      const res = await fetch('/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages, skip_memory: skipMemory }) });
+      const data = await res.json();
+      if (!data.ok) error = data.error;
+    } catch (err) { error = 'Can\'t reach the bot. Start it again with "Start Goggins Bot.command", then retry.'; }
+    setBusy(false); clearBtn.textContent = 'New chat';
+    if (error) {
+      notice('This chat isn\'t in memory yet, so it\'s still open. ' + error,
+        [['Retry', () => endChat(false)], ['Save chat without updating memory', () => endChat(true)]]);
+      return;
     }
-    clearBtn.disabled = false; send.disabled = false; clearBtn.textContent = 'New chat';
   }
   messages = []; localStorage.removeItem('goggins-chat');
   log.innerHTML = '<p class="empty">What\'s going on? Tell me the truth.</p>';
-  if (note) alertLine(note);
-};
-function alertLine(text) { const p = document.createElement('p'); p.className = 'empty'; p.style.marginTop = '8px'; p.textContent = text; log.appendChild(p); }
+}
 t.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); document.getElementById('f').requestSubmit(); } });
 
 document.getElementById('f').onsubmit = e => {
